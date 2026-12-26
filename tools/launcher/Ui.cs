@@ -193,7 +193,7 @@ namespace Yktk3Launcher
             var dispatcher = Dispatcher;
             new System.Threading.Thread(delegate()
             {
-                ReleaseUpdate info = Releases.Check(Launcher.Dir);
+                ReleaseUpdate info = Releases.Check(Launcher);
                 dispatcher.BeginInvoke(new Action(delegate
                 {
                     LastRelease = info;
@@ -204,6 +204,17 @@ namespace Yktk3Launcher
                         Launcher.SetState("ReleasePage", info.Page ?? "");
                     }
                     ShowReleaseBadge();
+                    if (info.Newer && ReleaseUpdater.AutoEnabled(Launcher))
+                    {
+                        ReleaseUpdater.DownloadInBackground(Launcher, info, delegate(string error)
+                        {
+                            if (error == null)
+                            {
+                                ShowReleaseBadge();
+                                Toast("새 버전 " + info.Latest + "을 받아 두었습니다. 다음에 런처를 켜면 자동 적용됩니다.");
+                            }
+                        });
+                    }
                     if (done != null)
                         done();
                     else if (info.Newer)
@@ -214,9 +225,19 @@ namespace Yktk3Launcher
 
         void ShowReleaseBadge()
         {
+            string[] ready = ReleaseUpdater.Ready(Launcher);
             bool newer = LastRelease != null && LastRelease.Newer;
-            UpdateBadge.Text = newer ? "↑ 새 버전 " + LastRelease.Latest : "";
-            UpdateBadge.Visibility = newer ? Visibility.Visible : Visibility.Collapsed;
+            bool staged = ready != null && (LastRelease == null || !newer || ready[0] == LastRelease.Latest);
+            if (staged && ready != null)
+            {
+                UpdateBadge.Text = "↑ 새 버전 " + ready[0] + " (준비됨)";
+                UpdateBadge.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                UpdateBadge.Text = newer ? "↑ 새 버전 " + LastRelease.Latest : "";
+                UpdateBadge.Visibility = newer ? Visibility.Visible : Visibility.Collapsed;
+            }
         }
 
         public void ShowUpdateBadge(UpdateInfo info)

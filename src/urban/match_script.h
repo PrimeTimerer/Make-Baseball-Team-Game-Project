@@ -27,9 +27,10 @@ class PS2Runtime;
 // Stacking sets the batter's at-bat values (rg+0xAC..0xC4) and the pitcher's pitch object values to base x multiplier
 // + added value, past 99. 타구 비거리 moves hits from the shallow outfield (no HR roll) to the deep zones behind them
 // (sub_32C690 hook). limit=0 (the default) puts no cap on forced HR / hit / walk per half-inning.
-// Settings: match_script.ini in the user folder (enabled=, steal=, limit=, rule=<target>,<bat|pit>,<hr|hit|k|bb>,
-// boost=<target>,<stat>,<percent>,<add>), read again when it changes. Targets: own (the own club's players), opp (the
-// opponents in the own club's games), all (everyone, every game), or a player's global ID.
+// Settings: match_script.ini in the user folder (enabled=, steal=, limit=, rule=<target>,<bat|pit>,<hr|hit|k|bb>[,7
+// condition ints[,both|3d|sim|off]], boost=<target>,<stat>,<percent>,<add>), read again when it changes. Targets: own
+// (the own club's players), opp (the opponents in the own club's games), all (everyone, every game), or a player's
+// global ID. Match mode uses simgame match [0x5E783C]+0x39C (sub_29FF88): 2 = live 3D match, 0/1 = simulation.
 namespace urban::matchscript
 {
     void install(PS2Runtime &runtime, uint8_t *rdram, const std::filesystem::path &userDir);

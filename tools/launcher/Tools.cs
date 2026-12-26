@@ -149,17 +149,83 @@ namespace Yktk3Launcher
                 updateStack.Children.Add(Ui.Text("이 폴더는 git으로 받은 저장소 안에 있지 않아 자동 업데이트를 할 수 없습니다. GitHub에서 새 버전을 받아 다시 빌드하세요.", "Caption"));
             else if (root == null)
             {
-                // a release folder: GitHub releases, and how to update by unpacking the new ZIP over this folder
+                // a release folder: GitHub releases, GT6-grade safe updater (backup + --selftest + rollback)
                 updateStack.Children.Add(Ui.Text("지금 버전: " + release + " (배포판)", "Body"));
                 ReleaseUpdate latest = Window.LastRelease;
+                string[] ready = ReleaseUpdater.Ready(Launcher);
+                string previous = ReleaseUpdater.Previous(Launcher);
                 if (releaseChecking)
                     updateStack.Children.Add(Ui.Text("확인하는 중...", "Caption"));
                 else if (latest != null && latest.Error != null)
                     updateStack.Children.Add(Ui.Text("확인하지 못했습니다: " + latest.Error, "Caption"));
+                else if (latest != null && latest.Skipped)
+                    updateStack.Children.Add(Ui.Text("자가 점검에 실패했던 새 버전을 건너뜁니다: " + latest.Latest, "Caption"));
                 else if (latest != null)
-                    updateStack.Children.Add(latest.Newer ? Ui.Chip("", "새 버전 " + latest.Latest, Ui.Brush("Accent")) : Ui.Chip("", "최신입니다", Ui.Brush("Good")));
+                    updateStack.Children.Add(latest.Newer
+                        ? Ui.Chip("", "새 버전 " + latest.Latest + (ready != null && ready[0] == latest.Latest ? " (준비됨)" : ""), Ui.Brush("Accent"))
+                        : Ui.Chip("", "최신입니다", Ui.Brush("Good")));
+                else if (ready != null)
+                    updateStack.Children.Add(Ui.Chip("", "새 버전 " + ready[0] + " (준비됨, 재시작 시 자동 적용)", Ui.Brush("Accent")));
+
+                updateStack.Children.Add(Ui.Setting("자동 업데이트 (하루 1회 확인·백그라운드 받기)",
+                    "새 버전이 있으면 조용히 받아 두고 다음 실행 시 자동으로 적용합니다. 새 런처는 --selftest 점검을 통과해야 유지되며 실패하면 자동으로 되돌립니다.",
+                    Ui.Switch(Launcher.State("AutoUpdate", "1") != "0", delegate(bool on) { Launcher.SetState("AutoUpdate", on ? "1" : "0"); })));
+                updateStack.Children.Add(Ui.Setting("GitHub CLI(gh) 로그인 사용 (선택)",
+                    "공개 저장소는 보통 토큰이 필요 없습니다. API 한도 확대나 비공개 포크 사용 시에만 켜세요.",
+                    Ui.Switch(Launcher.State("UseGhCli", "0") == "1", delegate(bool on) { Launcher.SetState("UseGhCli", on ? "1" : "0"); Window.Refresh(); })));
+                var tokenBox = new PasswordBox
+                {
+                    Width = 220, Height = 28, VerticalContentAlignment = VerticalAlignment.Center,
+                    Background = Ui.Brush("Field"), Foreground = Ui.Brush("Text"), BorderBrush = Ui.Brush("Line"), BorderThickness = new Thickness(1),
+                    Margin = new Thickness(0, 0, 8, 0),
+                };
+                var tokenControls = new List<UIElement>
+                {
+                    tokenBox,
+                    Ui.Button("저장", delegate
+                    {
+                        if (tokenBox.Password.Trim().Length == 0)
+                        {
+                            Window.Toast("저장할 토큰을 먼저 붙여 넣으세요");
+                            return;
+                        }
+                        UpdateAuth.Save(Launcher, tokenBox.Password);
+                        Window.Toast("토큰을 DPAPI로 암호화해 저장했습니다");
+                        Window.Refresh();
+                    }, null, null, new Thickness(0, 0, UpdateAuth.HasSaved(Launcher) ? 8 : 0, 0)),
+                };
+                if (UpdateAuth.HasSaved(Launcher))
+                    tokenControls.Add(Ui.Button("삭제", delegate
+                    {
+                        UpdateAuth.Clear(Launcher);
+                        Window.Toast("저장된 토큰을 삭제했습니다");
+                        Window.Refresh();
+                    }));
+                updateStack.Children.Add(Ui.Setting("선택: GitHub 토큰 (DPAPI)", UpdateAuth.Describe(Launcher) + " · api.github.com 으로만 전송", Ui.Row(tokenControls.ToArray())));
+
+                var actionRow = new List<UIElement>();
                 if (latest != null && latest.Newer)
-                    updateStack.Children.Add(Ui.Row(Ui.Button("지금 업데이트", delegate { Window.UpdateNow(); }, "AccentButton", null, new Thickness(0, 12, 0, 0))));
+                    actionRow.Add(Ui.Button("지금 업데이트", delegate { Window.UpdateNow(); }, "AccentButton", null, new Thickness(0, 12, 8, 0)));
+                if (previous != null)
+                    actionRow.Add(Ui.Button("이전 버전으로 되돌리기 (" + previous + ")", delegate
+                    {
+                        Window.Confirm("이전 버전으로 되돌릴까요?", "이전 버전(" + previous + ")으로 되돌립니다. 자동 업데이트는 꺼집니다.", "되돌리기", delegate
+                        {
+                            try
+                            {
+                                ReleaseUpdater.Rollback(Launcher, null);
+                                Window.Toast("이전 버전 " + previous + "으로 되돌렸습니다. 다시 실행합니다.");
+                                Process.Start(new ProcessStartInfo(Path.Combine(Launcher.Dir, "YKTK3 Launcher.exe")) { WorkingDirectory = Launcher.Dir });
+                                Application.Current.Shutdown();
+                            }
+                            catch (Exception error)
+                            {
+                                Window.Error("되돌리지 못했습니다", error);
+                            }
+                        });
+                    }, null, null, new Thickness(0, 12, 8, 0)));
+                if (actionRow.Count > 0)
+                    updateStack.Children.Add(Ui.Row(actionRow.ToArray()));
                 string page = latest != null && latest.Page != null ? latest.Page : Releases.Page;
                 updateStack.Children.Add(Ui.Row(
                     Ui.Button("업데이트 확인", delegate
@@ -554,11 +620,23 @@ namespace Yktk3Launcher
 
         public static string Get(string url)
         {
+            return Get(url, null);
+        }
+
+        public static string Get(string url, string token)
+        {
+            Uri uri;
+            if (Uri.TryCreate(url, UriKind.Absolute, out uri) && uri.IsFile)
+                return File.ReadAllText(uri.LocalPath, Encoding.UTF8);
+            if (Path.IsPathRooted(url) && File.Exists(url))
+                return File.ReadAllText(url, Encoding.UTF8);
             ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072; // TLS 1.2
             using (var web = new WebClient())
             {
                 web.Headers[HttpRequestHeader.UserAgent] = "YKTK3-Launcher";
                 web.Headers[HttpRequestHeader.Accept] = "application/vnd.github+json";
+                if (!string.IsNullOrEmpty(token))
+                    web.Headers[HttpRequestHeader.Authorization] = "Bearer " + token;
                 web.Encoding = Encoding.UTF8;
                 return web.DownloadString(url);
             }

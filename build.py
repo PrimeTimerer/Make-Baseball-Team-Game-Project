@@ -114,7 +114,7 @@ def build_launcher():
     source = ROOT / "tools" / "launcher"
     references = ["System.Core.dll", "System.Xaml.dll", "System.Xml.dll", "System.Windows.Forms.dll", "System.Drawing.dll",
                   "System.IO.Compression.dll", "System.IO.Compression.FileSystem.dll", "System.Web.Extensions.dll",
-                  "Microsoft.VisualBasic.dll",
+                  "System.Security.dll", "Microsoft.VisualBasic.dll",
                   framework / "WPF" / "PresentationCore.dll", framework / "WPF" / "PresentationFramework.dll",
                   framework / "WPF" / "WindowsBase.dll"]
     BIN.mkdir(parents=True, exist_ok=True)

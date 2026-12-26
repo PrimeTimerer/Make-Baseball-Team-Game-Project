@@ -262,16 +262,146 @@ namespace Yktk3Launcher
         }
     }
 
+    // Optional token for GitHub API (public repo needs none by default; UseGhCli defaults to "0").
+    // Sources in order: DPAPI-protected TokenProtected in launcher.ini, or gh auth token (when UseGhCli == "1").
+    // A real token is sent ONLY to https://api.github.com. Loopback receives YKTK3_LAUNCHER_TEST_TOKEN when set.
+    public static class UpdateAuth
+    {
+        static readonly byte[] Entropy = Encoding.UTF8.GetBytes("Yktk3Launcher.token.v1");
+        static string ghToken;
+        static bool ghAsked;
+
+        public static bool HasSaved(Launcher launcher)
+        {
+            return launcher.State("TokenProtected", "").Length > 0;
+        }
+
+        public static void Save(Launcher launcher, string token)
+        {
+            string trimmed = (token ?? "").Trim();
+            if (trimmed.Length == 0)
+            {
+                Clear(launcher);
+                return;
+            }
+            byte[] sealedBytes = ProtectedData.Protect(Encoding.UTF8.GetBytes(trimmed), Entropy, DataProtectionScope.CurrentUser);
+            launcher.SetState("TokenProtected", Convert.ToBase64String(sealedBytes));
+        }
+
+        public static void Clear(Launcher launcher)
+        {
+            launcher.SetState("TokenProtected", "");
+        }
+
+        static string Saved(Launcher launcher)
+        {
+            try
+            {
+                string text = launcher.State("TokenProtected", "");
+                if (text.Length == 0)
+                    return null;
+                string token = Encoding.UTF8.GetString(ProtectedData.Unprotect(Convert.FromBase64String(text), Entropy, DataProtectionScope.CurrentUser));
+                return token.Length > 0 ? token : null;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
+
+        public static string GhPath()
+        {
+            try
+            {
+                foreach (string dir in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';'))
+                {
+                    if (dir.Trim().Length == 0)
+                        continue;
+                    string path = Path.Combine(dir.Trim().Trim('"'), "gh.exe");
+                    if (File.Exists(path))
+                        return path;
+                }
+            }
+            catch (Exception)
+            {
+            }
+            return null;
+        }
+
+        static string FromGh()
+        {
+            if (ghAsked)
+                return ghToken;
+            ghAsked = true;
+            try
+            {
+                string gh = GhPath();
+                if (gh == null)
+                    return null;
+                var info = new ProcessStartInfo(gh, "auth token --hostname github.com")
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                };
+                using (Process p = Process.Start(info))
+                {
+                    string text = p.StandardOutput.ReadToEnd().Trim();
+                    if (!p.WaitForExit(8000))
+                    {
+                        try { p.Kill(); } catch (Exception) { }
+                        return null;
+                    }
+                    if (p.ExitCode == 0 && text.Length > 0 && !text.Contains(" "))
+                        ghToken = text;
+                }
+            }
+            catch (Exception)
+            {
+            }
+            return ghToken;
+        }
+
+        public static string For(Launcher launcher, string address)
+        {
+            Uri uri;
+            if (!Uri.TryCreate(address, UriKind.Absolute, out uri) || uri.IsFile)
+                return null;
+            if (uri.IsLoopback)
+            {
+                string test = Environment.GetEnvironmentVariable("YKTK3_LAUNCHER_TEST_TOKEN");
+                return string.IsNullOrEmpty(test) ? null : test;
+            }
+            if (uri.Scheme != Uri.UriSchemeHttps || !uri.Host.Equals("api.github.com", StringComparison.OrdinalIgnoreCase))
+                return null;
+            string saved = Saved(launcher);
+            if (saved != null)
+                return saved;
+            return launcher.State("UseGhCli", "0") == "1" ? FromGh() : null;
+        }
+
+        public static string Describe(Launcher launcher)
+        {
+            if (Saved(launcher) != null)
+                return "저장된 토큰 사용 (DPAPI)";
+            if (launcher.State("UseGhCli", "0") == "1")
+                return FromGh() != null ? "이 PC의 GitHub CLI 로그인 사용" : "GitHub CLI 로그인을 쓰도록 했지만 gh가 토큰을 주지 않음";
+            return "토큰 없음 (공개 저장소 기본)";
+        }
+    }
+
     public class ReleaseUpdate
     {
         public string Local, Latest, Page, Error;
-        public ReleaseAsset Program, Korean; // the newest release's YKTK3-PC and YKTK3-Korean ZIPs (not in the daily cache)
-        public bool Newer { get { return Error == null && Latest != null && Local != null && string.CompareOrdinal(Latest, Local) > 0; } }
+        public ReleaseAsset Program, Korean;
+        public bool Skipped;
+        public bool Newer { get { return Error == null && !Skipped && Latest != null && Local != null && string.CompareOrdinal(Latest, Local) > 0; } }
     }
 
     public class ReleaseAsset
     {
-        public string Name, Url, Sha256; // Sha256: GitHub's digest of the upload, lower case (null when GitHub gives none)
+        public string Name, Url, AssetUrl, Sha256;
         public long Size;
     }
 
@@ -293,15 +423,87 @@ namespace Yktk3Launcher
 
         public static string Page { get { return "https://github.com/" + Updater.Repository + "/releases"; } }
 
+        public static string Feed(Launcher launcher)
+        {
+            string custom = launcher.State("UpdateFeed", "");
+            return custom.Length > 0 ? custom : "https://api.github.com/repos/" + Updater.Repository + "/releases?per_page=30";
+        }
+
+        static int StatusCode(WebException error)
+        {
+            var response = error.Response as HttpWebResponse;
+            return response == null ? 0 : (int)response.StatusCode;
+        }
+
         public static ReleaseUpdate Check(string dir)
         {
-            var info = new ReleaseUpdate { Local = Version(dir) };
+            return Check(new Launcher(dir));
+        }
+
+        public static ReleaseUpdate Check(Launcher launcher)
+        {
+            var info = new ReleaseUpdate { Local = Version(launcher.Dir) };
             try
             {
-                var list = new JavaScriptSerializer().Deserialize<ArrayList>(Updater.Get("https://api.github.com/repos/" + Updater.Repository + "/releases?per_page=30"));
-                foreach (Dictionary<string, object> release in list.Cast<Dictionary<string, object>>())
+                string feed = Feed(launcher);
+                string token = UpdateAuth.For(launcher, feed);
+                string text;
+                try
                 {
-                    string tag = release["tag_name"] as string;
+                    text = Updater.Get(feed, token);
+                }
+                catch (WebException error)
+                {
+                    int status = StatusCode(error);
+                    if (status == 401)
+                        throw new InvalidOperationException("GitHub 토큰이 거부되었습니다 (만료되었거나 잘못된 토큰입니다).");
+                    if (status == 403)
+                        throw new InvalidOperationException("GitHub이 요청을 거절했습니다 (요청 횟수 한도이거나 권한 부족).");
+                    if (status == 404)
+                    {
+                        string repoUrl = null;
+                        if (feed.EndsWith("/releases?per_page=30", StringComparison.OrdinalIgnoreCase))
+                            repoUrl = feed.Substring(0, feed.Length - "/releases?per_page=30".Length);
+                        else if (feed.EndsWith("/releases/latest", StringComparison.OrdinalIgnoreCase))
+                            repoUrl = feed.Substring(0, feed.Length - "/releases/latest".Length);
+                        else if (feed.EndsWith("/releases", StringComparison.OrdinalIgnoreCase))
+                            repoUrl = feed.Substring(0, feed.Length - "/releases".Length);
+                        bool visible = false;
+                        if (repoUrl != null)
+                        {
+                            try
+                            {
+                                Updater.Get(repoUrl, token);
+                                visible = true;
+                            }
+                            catch (WebException)
+                            {
+                            }
+                        }
+                        if (visible)
+                            throw new InvalidOperationException("저장소는 보이지만 아직 릴리스가 없습니다.");
+                        throw new InvalidOperationException(token == null
+                            ? "저장소를 찾지 못했습니다 (404). 비공개 저장소라면 GitHub CLI 로그인 또는 도구 탭의 토큰 설정이 필요합니다."
+                            : "이 토큰으로는 저장소를 볼 수 없습니다 (404, 저장소 읽기 권한 확인 필요).");
+                    }
+                    throw;
+                }
+                var serializer = new JavaScriptSerializer { MaxJsonLength = 8 * 1024 * 1024 };
+                object parsed = serializer.DeserializeObject(text);
+                var list = new List<Dictionary<string, object>>();
+                if (parsed is object[])
+                    foreach (object item in (object[])parsed)
+                        if (item is Dictionary<string, object>)
+                            list.Add((Dictionary<string, object>)item);
+                if (parsed is ArrayList)
+                    foreach (object item in (ArrayList)parsed)
+                        if (item is Dictionary<string, object>)
+                            list.Add((Dictionary<string, object>)item);
+                if (parsed is Dictionary<string, object>)
+                    list.Add((Dictionary<string, object>)parsed);
+                foreach (Dictionary<string, object> release in list)
+                {
+                    string tag = release.ContainsKey("tag_name") ? release["tag_name"] as string : null;
                     bool skip = (release.ContainsKey("draft") && release["draft"] is bool && (bool)release["draft"]) ||
                                 (release.ContainsKey("prerelease") && release["prerelease"] is bool && (bool)release["prerelease"]);
                     if (tag == null || !tag.StartsWith("yktk3-") || skip)
@@ -310,13 +512,19 @@ namespace Yktk3Launcher
                     if (info.Latest == null || string.CompareOrdinal(version, info.Latest) > 0)
                     {
                         info.Latest = version;
-                        info.Page = release["html_url"] as string;
+                        info.Page = release.ContainsKey("html_url") ? release["html_url"] as string : null;
                         info.Program = Asset(release, "YKTK3-PC-");
                         info.Korean = Asset(release, "YKTK3-Korean-");
                     }
                 }
                 if (info.Latest == null)
                     info.Error = "GitHub에 릴리스가 없습니다";
+                else
+                {
+                    string skipVersion = launcher.State("SkipUpdate", "");
+                    if (!string.IsNullOrEmpty(skipVersion) && skipVersion == info.Latest && info.Local != null && string.CompareOrdinal(info.Latest, info.Local) > 0)
+                        info.Skipped = true;
+                }
             }
             catch (Exception error)
             {
@@ -341,6 +549,7 @@ namespace Yktk3Launcher
                 {
                     Name = name,
                     Url = asset.ContainsKey("browser_download_url") ? asset["browser_download_url"] as string : null,
+                    AssetUrl = asset.ContainsKey("url") ? asset["url"] as string : null,
                     Size = asset.ContainsKey("size") && asset["size"] != null ? Convert.ToInt64(asset["size"]) : 0,
                     Sha256 = digest != null && digest.StartsWith("sha256:") ? digest.Substring(7).ToLowerInvariant() : null
                 };
@@ -366,19 +575,34 @@ namespace Yktk3Launcher
         public string Note = "";
     }
 
-    // One-click update of a release folder. The newest release's YKTK3-PC ZIP (and the Korean ZIP when an older Korean patch
-    // is installed) is downloaded into update.new next to the game, checked against GitHub's size and SHA-256 and unpacked
-    // there. Then each file is swapped in, the old one renamed to *.old first: Windows lets a file in use (the running
-    // launcher, a DLL it loaded) be renamed, and any failure puts every old file back. User files (settings, saves, cheats per
-    // save, the Korean patch) are not in the ZIP; their names are skipped anyway.
+    // GT6-grade updater for release folders:
+    // - update\download: active download/unpack staging (deleted on startup if broken)
+    // - update\ready: verified new version waiting to be applied (ready.txt = "<version>\t<page>")
+    // - update\backup: replaced files + added.txt + from.txt (for one-click/auto rollback)
+    // - After swapping YKTK3 Launcher.exe, runs --selftest (30s timeout). On failure, auto-rolls back and records SkipUpdate.
     public static class ReleaseUpdater
     {
-        const string Leftovers = "update.old.txt"; // *.old files still in use when an update ended: deleted at the next start
+        const string Leftovers = "update.old.txt";
+        const string OldLauncherName = "YKTK3 Launcher.old.exe";
+        const string LauncherExeName = "YKTK3 Launcher.exe";
 
-        static readonly string[] UserFiles = { "config.ini", "controls.ini", "launcher.ini", Leftovers };
-        static readonly string[] UserFolders = { "memcards", "states", "cheat_saves", "logs", "game", "korean", "korean.off", "korean.new", "update.new" };
+        static readonly string[] UserFiles = {
+            "config.ini", "controls.ini", "launcher.ini",
+            "player_cheats.ini", "scout_cheats.ini", "staff_cheats.ini",
+            "match_script.ini", "ichinen_cheats.ini", "ability_limits.ini",
+            "ichinen_skills.bin", "stadium_cheats.ini",
+            "ready.txt", OldLauncherName, Leftovers
+        };
+        static readonly string[] UserFolders = {
+            "memcards", "states", "cheat_saves", "cheat_values",
+            "logs", "game", "game_data", "korean", "korean.off", "korean.new",
+            "update", "update.new"
+        };
 
-        static string Staging(string dir) { return Path.Combine(dir, "update.new"); }
+        static string DownloadDir(string dir) { return Path.Combine(dir, "update", "download"); }
+        static string ReadyDir(string dir) { return Path.Combine(dir, "update", "ready"); }
+        static string BackupDir(string dir) { return Path.Combine(dir, "update", "backup"); }
+        static string LegacyStaging(string dir) { return Path.Combine(dir, "update.new"); }
 
         public static bool GameRunning(Launcher launcher)
         {
@@ -399,7 +623,147 @@ namespace Yktk3Launcher
             return false;
         }
 
-        // progress: a line for the window (from this thread). Throws with a message for the player; the folder is then as it was.
+        public static bool AutoEnabled(Launcher launcher)
+        {
+            return launcher.State("AutoUpdate", "1") != "0" &&
+                   Releases.Version(launcher.Dir) != null &&
+                   Updater.RepoRoot(launcher.Dir) == null;
+        }
+
+        public static string[] Ready(Launcher launcher)
+        {
+            try
+            {
+                string marker = Path.Combine(ReadyDir(launcher.Dir), "ready.txt");
+                if (!File.Exists(marker))
+                    return null;
+                string[] parts = File.ReadAllText(marker, Encoding.UTF8).Trim().Split('\t');
+                return parts.Length >= 1 && parts[0].Length > 0 ? parts : null;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
+
+        public static string Previous(Launcher launcher)
+        {
+            try
+            {
+                string marker = Path.Combine(BackupDir(launcher.Dir), "from.txt");
+                if (!File.Exists(marker))
+                    return null;
+                string text = File.ReadAllText(marker, Encoding.UTF8).Split('\t')[0].Trim();
+                return text.Length > 0 ? text : null;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
+
+        static void Log(Launcher launcher, string line)
+        {
+            try
+            {
+                Directory.CreateDirectory(launcher.LogsDir);
+                File.AppendAllText(Path.Combine(launcher.LogsDir, "update.log"),
+                    DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " " + line + "\r\n", new UTF8Encoding(false));
+            }
+            catch (Exception)
+            {
+            }
+        }
+
+        public static void DownloadInBackground(Launcher launcher, ReleaseUpdate info, Action<string> done)
+        {
+            string[] ready = Ready(launcher);
+            if (ready != null && ready[0] == info.Latest)
+            {
+                if (done != null)
+                    done(null);
+                return;
+            }
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                string error = null;
+                try
+                {
+                    Stage(launcher, info, null);
+                }
+                catch (Exception e)
+                {
+                    error = e.Message;
+                    Log(launcher, "백그라운드 다운로드 실패: " + error);
+                }
+                if (done != null && System.Windows.Application.Current != null)
+                    System.Windows.Application.Current.Dispatcher.BeginInvoke((Action)delegate { done(error); });
+            });
+        }
+
+        public static void Stage(Launcher launcher, ReleaseUpdate info, Action<string> progress)
+        {
+            if (info.Program == null || (info.Program.Url == null && info.Program.AssetUrl == null))
+                throw new IOException("새 버전 " + info.Latest + "에 YKTK3-PC ZIP이 없습니다. 다운로드 페이지에서 직접 받으세요.");
+            string work = DownloadDir(launcher.Dir);
+            TryDelete(work);
+            Directory.CreateDirectory(work);
+            try
+            {
+                string zip = Path.Combine(work, info.Program.Name);
+                Download(launcher, info.Program, zip, progress, "새 버전 " + info.Latest + " 받는 중");
+                Report(progress, "푸는 중...");
+                string unpacked = Path.Combine(work, "files");
+                Unpack(zip, unpacked);
+                File.Delete(zip);
+                string ready = ReadyDir(launcher.Dir);
+                TryDelete(ready);
+                Directory.CreateDirectory(Path.GetDirectoryName(ready));
+                Directory.Move(unpacked, ready);
+                File.WriteAllText(Path.Combine(ready, "ready.txt"), info.Latest + "\t" + (info.Page ?? ""), new UTF8Encoding(false));
+                Report(progress, "받아 둠: " + info.Latest);
+                Log(launcher, "준비 완료: " + info.Latest);
+            }
+            finally
+            {
+                TryDelete(work);
+            }
+        }
+
+        public static bool ApplyAtStart(Launcher launcher, string[] args)
+        {
+            string[] ready = Ready(launcher);
+            if (ready == null)
+                return false;
+            string local = Releases.Version(launcher.Dir);
+            if (local == null || Updater.RepoRoot(launcher.Dir) != null || string.CompareOrdinal(ready[0], local) <= 0)
+            {
+                TryDelete(ReadyDir(launcher.Dir));
+                return false;
+            }
+            string skip = launcher.State("SkipUpdate", "");
+            if (!string.IsNullOrEmpty(skip) && skip == ready[0])
+            {
+                TryDelete(ReadyDir(launcher.Dir));
+                return false;
+            }
+            if (!AutoEnabled(launcher) || GameRunning(launcher))
+                return false;
+            try
+            {
+                UpdateResult result = Apply(launcher, null);
+                Log(launcher, "시작 시 자동 적용 완료: " + result.Version);
+                string exe = Path.Combine(launcher.Dir, LauncherExeName);
+                Process.Start(new ProcessStartInfo(exe, string.Join(" ", args.Select(a => "\"" + a + "\""))) { WorkingDirectory = launcher.Dir });
+                return true;
+            }
+            catch (Exception error)
+            {
+                Log(launcher, "시작 시 자동 적용 실패: " + error.Message);
+                return false;
+            }
+        }
+
         public static UpdateResult Run(Launcher launcher, Action<string> progress)
         {
             if (Releases.Version(launcher.Dir) == null || Updater.RepoRoot(launcher.Dir) != null)
@@ -407,41 +771,28 @@ namespace Yktk3Launcher
             if (GameRunning(launcher))
                 throw new InvalidOperationException("게임이 켜져 있습니다. 게임을 끈 뒤 다시 누르세요.");
             Report(progress, "새 버전을 확인하는 중...");
-            ReleaseUpdate info = Releases.Check(launcher.Dir);
+            ReleaseUpdate info = Releases.Check(launcher);
             if (info.Error != null)
                 throw new IOException("GitHub에서 새 버전을 확인하지 못했습니다: " + info.Error);
+            if (info.Skipped)
+                throw new InvalidOperationException("새 버전 " + info.Latest + "은(는) 이전 자가 점검에 실패해 건너뛰었습니다 (SkipUpdate).");
             if (!info.Newer)
                 return new UpdateResult();
-            if (info.Program == null || info.Program.Url == null)
-                throw new IOException("새 버전 " + info.Latest + "에 YKTK3-PC ZIP이 없습니다. 다운로드 페이지에서 직접 받으세요.");
-            string staging = Staging(launcher.Dir);
-            try
+            string[] ready = Ready(launcher);
+            if (ready == null || ready[0] != info.Latest)
+                Stage(launcher, info, progress);
+            UpdateResult result = Apply(launcher, progress);
+            if ((KoreanPatch.On(launcher) || KoreanPatch.Off(launcher)) && info.Korean != null && (info.Korean.Url != null || info.Korean.AssetUrl != null))
             {
-                TryDelete(staging);
-                Directory.CreateDirectory(staging);
-                string zip = Path.Combine(staging, info.Program.Name);
-                Download(info.Program, zip, progress, "새 버전 " + info.Latest + " 받는 중");
-                string koreanZip = null;
-                if ((KoreanPatch.On(launcher) || KoreanPatch.Off(launcher)) && info.Korean != null && info.Korean.Url != null)
+                string have = KoreanPatch.Version(launcher), offered = KoreanPatch.ZipVersion(info.Korean.Name);
+                if (have == null || (offered != null && string.CompareOrdinal(offered, have) > 0))
                 {
-                    string have = KoreanPatch.Version(launcher), offered = KoreanPatch.ZipVersion(info.Korean.Name);
-                    if (have == null || (offered != null && string.CompareOrdinal(offered, have) > 0))
-                    {
-                        koreanZip = Path.Combine(staging, info.Korean.Name);
-                        Download(info.Korean, koreanZip, progress, "새 한글 패치 받는 중");
-                    }
-                }
-                Report(progress, "푸는 중...");
-                string files = Path.Combine(staging, "files");
-                Unpack(zip, files);
-                File.Delete(zip);
-                Report(progress, "파일을 바꾸는 중...");
-                Swap(launcher.Dir, files);
-                var result = new UpdateResult { Version = Releases.Version(launcher.Dir) ?? info.Latest };
-                if (koreanZip != null)
-                {
+                    string work = DownloadDir(launcher.Dir);
                     try
                     {
+                        Directory.CreateDirectory(work);
+                        string koreanZip = Path.Combine(work, info.Korean.Name);
+                        Download(launcher, info.Korean, koreanZip, progress, "새 한글 패치 받는 중");
                         bool off = KoreanPatch.Off(launcher);
                         KoreanPatch.Install(launcher, koreanZip);
                         if (off)
@@ -452,46 +803,282 @@ namespace Yktk3Launcher
                     {
                         result.Note = "한글 패치는 바꾸지 못했습니다(" + error.Message + "). 홈의 '한글 패치'에서 다시 설치하세요.";
                     }
+                    finally
+                    {
+                        TryDelete(work);
+                    }
                 }
-                return result;
             }
-            finally
+            return result;
+        }
+
+        static bool IsProtectedRelative(string relative)
+        {
+            string r = relative.Replace('/', '\\').TrimStart('\\');
+            string[] parts = r.Split('\\');
+            if (parts.Length == 0)
+                return true;
+            if (parts.Length == 1)
+                return UserFiles.Contains(parts[0], StringComparer.OrdinalIgnoreCase);
+            return UserFolders.Contains(parts[0], StringComparer.OrdinalIgnoreCase);
+        }
+
+        static List<string> ListRelatives(string root)
+        {
+            if (!Directory.Exists(root))
+                return new List<string>();
+            string prefix = root.TrimEnd('\\') + "\\";
+            return Directory.GetFiles(root, "*", SearchOption.AllDirectories)
+                .Select(f => f.Substring(prefix.Length))
+                .Where(r => !IsProtectedRelative(r))
+                .ToList();
+        }
+
+        static UpdateResult Apply(Launcher launcher, Action<string> progress)
+        {
+            string readyDir = ReadyDir(launcher.Dir);
+            string[] ready = Ready(launcher);
+            if (ready == null)
+                throw new InvalidOperationException("받아 둔 새 버전이 없습니다.");
+            if (GameRunning(launcher))
+                throw new InvalidOperationException("게임이 켜져 있습니다. 게임을 끈 뒤 다시 누르세요.");
+            List<string> files = ListRelatives(readyDir);
+            if (!files.Any(f => f.Equals("yktk3.exe", StringComparison.OrdinalIgnoreCase)) ||
+                !files.Any(f => f.Equals(LauncherExeName, StringComparison.OrdinalIgnoreCase)))
+                throw new InvalidDataException("준비된 업데이트 폴더에 yktk3.exe와 런처가 없습니다.");
+            string backup = BackupDir(launcher.Dir);
+            string kept = Path.Combine(backup, "files");
+            string versionFile = Path.Combine(launcher.Dir, "VERSION.txt");
+            string oldVersion = Releases.Version(launcher.Dir) ?? "";
+            Report(progress, "지금 버전을 백업하는 중...");
+            TryDelete(backup);
+            Directory.CreateDirectory(kept);
+            var added = new List<string>();
+            foreach (string relative in files)
             {
-                TryDelete(staging);
+                string target = Path.Combine(launcher.Dir, relative);
+                if (!File.Exists(target))
+                {
+                    added.Add(relative);
+                    continue;
+                }
+                string keep = Path.Combine(kept, relative);
+                Directory.CreateDirectory(Path.GetDirectoryName(keep));
+                File.Copy(target, keep, true);
+            }
+            File.WriteAllLines(Path.Combine(backup, "added.txt"), added.ToArray(), new UTF8Encoding(false));
+            File.WriteAllText(Path.Combine(backup, "from.txt"), oldVersion + "\t" + (File.Exists(versionFile) ? "file" : "none"), new UTF8Encoding(false));
+            Report(progress, "파일을 바꾸는 중...");
+            try
+            {
+                Swap(launcher.Dir, readyDir, files);
+            }
+            catch (Exception)
+            {
+                try { PutBack(launcher); } catch (Exception) { }
+                throw;
+            }
+            File.WriteAllText(versionFile, ready[0] + "\n", new UTF8Encoding(false));
+            string selfTestError = SelfTest(launcher);
+            if (selfTestError != null)
+            {
+                TryDeleteFile(Path.Combine(launcher.Dir, LauncherExeName));
+                PutBack(launcher);
+                launcher.SetState("SkipUpdate", ready[0]);
+                TryDelete(readyDir);
+                string message = "새 런처가 자가 점검에 실패해 설치를 되돌렸습니다: " + ready[0] + " (" + selfTestError + ")";
+                Log(launcher, message);
+                throw new InvalidOperationException(message);
+            }
+            TryDelete(readyDir);
+            string installed = Releases.Version(launcher.Dir) ?? ready[0];
+            Log(launcher, "업데이트 완료: " + oldVersion + " -> " + installed);
+            return new UpdateResult { Version = installed };
+        }
+
+        static string SelfTest(Launcher launcher)
+        {
+            try
+            {
+                var info = new ProcessStartInfo(Path.Combine(launcher.Dir, LauncherExeName), "--selftest")
+                {
+                    WorkingDirectory = launcher.Dir,
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                };
+                using (Process p = Process.Start(info))
+                {
+                    if (!p.WaitForExit(30000))
+                    {
+                        try
+                        {
+                            p.Kill();
+                            p.WaitForExit(5000);
+                        }
+                        catch (Exception)
+                        {
+                        }
+                        return "no answer in 30 s";
+                    }
+                    return p.ExitCode == 0 ? null : "exit code 0x" + p.ExitCode.ToString("X8");
+                }
+            }
+            catch (Exception error)
+            {
+                return error.Message;
             }
         }
 
-        static void Download(ReleaseAsset asset, string path, Action<string> progress, string label)
+        static void PutBack(Launcher launcher)
+        {
+            string backup = BackupDir(launcher.Dir);
+            string kept = Path.Combine(backup, "files");
+            string versionFile = Path.Combine(launcher.Dir, "VERSION.txt");
+            string fromPath = Path.Combine(backup, "from.txt");
+            string[] from = File.Exists(fromPath) ? File.ReadAllText(fromPath, Encoding.UTF8).Split('\t') : new string[0];
+            if (Directory.Exists(kept))
+            {
+                List<string> restoreFiles = ListRelatives(kept);
+                CopyReplace(launcher.Dir, kept, restoreFiles);
+            }
+            string addedPath = Path.Combine(backup, "added.txt");
+            if (File.Exists(addedPath))
+            {
+                foreach (string added in File.ReadAllLines(addedPath, Encoding.UTF8))
+                {
+                    if (string.IsNullOrEmpty(added) || IsProtectedRelative(added))
+                        continue;
+                    TryDeleteFile(Path.Combine(launcher.Dir, added));
+                }
+            }
+            if (from.Length > 1 && from[1] == "file")
+                File.WriteAllText(versionFile, from[0] + "\n", new UTF8Encoding(false));
+            else if (File.Exists(versionFile))
+                TryDeleteFile(versionFile);
+        }
+
+        public static void Rollback(Launcher launcher, Action<string> progress)
+        {
+            string previous = Previous(launcher);
+            if (previous == null)
+                throw new InvalidOperationException("되돌릴 이전 버전이 없습니다.");
+            if (GameRunning(launcher))
+                throw new InvalidOperationException("게임이 켜져 있습니다. 게임을 끈 뒤 다시 누르세요.");
+            Report(progress, "이전 버전 " + previous + "으로 되돌리는 중...");
+            PutBack(launcher);
+            launcher.SetState("AutoUpdate", "0");
+            TryDelete(BackupDir(launcher.Dir));
+            TryDelete(ReadyDir(launcher.Dir));
+            Log(launcher, "이전 버전 " + previous + "으로 되돌림 (자동 업데이트 끔)");
+            Report(progress, "되돌렸습니다: " + previous);
+        }
+
+        static bool IsLocalPath(string address, out string localPath)
+        {
+            localPath = null;
+            if (string.IsNullOrEmpty(address))
+                return false;
+            Uri uri;
+            if (Uri.TryCreate(address, UriKind.Absolute, out uri))
+            {
+                if (uri.IsFile)
+                {
+                    localPath = uri.LocalPath;
+                    return true;
+                }
+                return false;
+            }
+            if (Path.IsPathRooted(address))
+            {
+                localPath = address;
+                return true;
+            }
+            return false;
+        }
+
+        static void Download(Launcher launcher, ReleaseAsset asset, string path, Action<string> progress, string label)
         {
             ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072; // TLS 1.2
-            var request = (HttpWebRequest)WebRequest.Create(asset.Url);
-            request.UserAgent = "YKTK3-Launcher";
-            request.Timeout = 30000;
-            request.ReadWriteTimeout = 60000;
             long done = 0;
             string hash;
-            using (var response = (HttpWebResponse)request.GetResponse())
-            using (Stream input = response.GetResponseStream())
-            using (FileStream output = File.Create(path))
-            using (SHA256 sha = SHA256.Create())
+            string localSource;
+            if (IsLocalPath(asset.Url, out localSource))
             {
-                long total = asset.Size > 0 ? asset.Size : response.ContentLength;
-                var buffer = new byte[1 << 16];
-                int read, shown = -1;
-                while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
+                File.Copy(localSource, path, true);
+                using (FileStream fs = File.OpenRead(path))
+                using (SHA256 sha = SHA256.Create())
                 {
-                    output.Write(buffer, 0, read);
-                    sha.TransformBlock(buffer, 0, read, null, 0);
-                    done += read;
-                    int percent = total > 0 ? (int)(done * 100 / total) : 0;
-                    if (percent != shown)
+                    done = fs.Length;
+                    hash = BitConverter.ToString(sha.ComputeHash(fs)).Replace("-", "").ToLowerInvariant();
+                }
+            }
+            else
+            {
+                string token = asset.AssetUrl != null ? UpdateAuth.For(launcher, asset.AssetUrl) : null;
+                bool viaApi = token != null;
+                string url = viaApi ? asset.AssetUrl : asset.Url;
+                HttpWebResponse response = null;
+                try
+                {
+                    bool sendToken = viaApi;
+                    for (int hop = 0; hop < 5; hop++)
                     {
-                        shown = percent;
-                        Report(progress, label + " " + percent + "% (" + done / 1048576 + " / " + Math.Max(total, 0) / 1048576 + " MB)");
+                        var request = (HttpWebRequest)WebRequest.Create(url);
+                        request.UserAgent = "YKTK3-Launcher";
+                        request.Timeout = 30000;
+                        request.ReadWriteTimeout = 60000;
+                        request.AllowAutoRedirect = false;
+                        if (sendToken)
+                        {
+                            request.Accept = "application/octet-stream";
+                            request.Headers[HttpRequestHeader.Authorization] = "Bearer " + token;
+                        }
+                        response = (HttpWebResponse)request.GetResponse();
+                        int code = (int)response.StatusCode;
+                        if (code >= 300 && code < 400)
+                        {
+                            string location = response.Headers[HttpResponseHeader.Location];
+                            response.Close();
+                            response = null;
+                            if (string.IsNullOrEmpty(location))
+                                throw new InvalidDataException("다운로드 리다이렉트 주소가 없습니다.");
+                            url = new Uri(new Uri(url), location).AbsoluteUri;
+                            sendToken = false; // never send Authorization header to redirected storage URL
+                            continue;
+                        }
+                        break;
+                    }
+                    if (response == null)
+                        throw new IOException("다운로드 리다이렉트가 너무 많습니다.");
+                    using (response)
+                    using (Stream input = response.GetResponseStream())
+                    using (FileStream output = File.Create(path))
+                    using (SHA256 sha = SHA256.Create())
+                    {
+                        long total = asset.Size > 0 ? asset.Size : response.ContentLength;
+                        var buffer = new byte[1 << 16];
+                        int read, shown = -1;
+                        while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
+                        {
+                            output.Write(buffer, 0, read);
+                            sha.TransformBlock(buffer, 0, read, null, 0);
+                            done += read;
+                            int percent = total > 0 ? (int)(done * 100 / total) : 0;
+                            if (percent != shown)
+                            {
+                                shown = percent;
+                                Report(progress, label + " " + percent + "% (" + done / 1048576 + " / " + Math.Max(total, 0) / 1048576 + " MB)");
+                            }
+                        }
+                        sha.TransformFinalBlock(buffer, 0, 0);
+                        hash = BitConverter.ToString(sha.Hash).Replace("-", "").ToLowerInvariant();
                     }
                 }
-                sha.TransformFinalBlock(buffer, 0, 0);
-                hash = BitConverter.ToString(sha.Hash).Replace("-", "").ToLowerInvariant();
+                finally
+                {
+                    if (response != null)
+                        response.Close();
+                }
             }
             if (asset.Size > 0 && done != asset.Size)
                 throw new IOException(asset.Name + "을 끝까지 받지 못했습니다(" + done + " / " + asset.Size + " 바이트). 다시 시도하세요.");
@@ -499,7 +1086,6 @@ namespace Yktk3Launcher
                 throw new IOException(asset.Name + "의 SHA-256이 GitHub 값과 다릅니다. 다시 시도하세요.");
         }
 
-        // The ZIP holds one folder, YKTK3-PC-<version>; its contents go to target.
         static void Unpack(string zip, string target)
         {
             string root = Path.GetFullPath(target) + Path.DirectorySeparatorChar;
@@ -525,31 +1111,43 @@ namespace Yktk3Launcher
                     entry.ExtractToFile(path, true);
                 }
             }
-            if (!File.Exists(Path.Combine(target, "yktk3.exe")) || !File.Exists(Path.Combine(target, "YKTK3 Launcher.exe")))
+            if (!File.Exists(Path.Combine(target, "yktk3.exe")) || !File.Exists(Path.Combine(target, LauncherExeName)))
                 throw new InvalidDataException("받은 ZIP에 yktk3.exe와 런처가 없습니다. 다운로드 페이지에서 직접 받으세요.");
         }
 
-        // Every file of source into dir. Old files are renamed *.old first; on any failure the new files are removed and the old
-        // ones put back. Then the *.old files are deleted; those still in use are listed for the next start.
-        static void Swap(string dir, string source)
+        static string MoveAsideName(string dir, string target)
         {
-            var renamed = new List<KeyValuePair<string, string>>(); // target, its old file
+            if (string.Equals(Path.GetFileName(target), LauncherExeName, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(Path.GetDirectoryName(target), dir, StringComparison.OrdinalIgnoreCase))
+            {
+                string oldExe = Path.Combine(dir, OldLauncherName);
+                if (TryDeleteFile(oldExe))
+                    return oldExe;
+            }
+            string old = target + ".old";
+            if (!TryDeleteFile(old))
+                old = target + "." + Guid.NewGuid().ToString("N").Substring(0, 8) + ".old";
+            return old;
+        }
+
+        static void Swap(string dir, string source, List<string> files)
+        {
+            var renamed = new List<KeyValuePair<string, string>>();
             var placed = new List<string>();
             try
             {
-                foreach (string file in Directory.GetFiles(source, "*", SearchOption.AllDirectories))
+                foreach (string relative in files)
                 {
-                    string target = Path.Combine(dir, file.Substring(source.Length + 1));
+                    string src = Path.Combine(source, relative);
+                    string target = Path.Combine(dir, relative);
                     Directory.CreateDirectory(Path.GetDirectoryName(target));
                     if (File.Exists(target))
                     {
-                        string old = target + ".old";
-                        if (!TryDeleteFile(old))
-                            old = target + "." + Guid.NewGuid().ToString("N").Substring(0, 8) + ".old";
+                        string old = MoveAsideName(dir, target);
                         File.Move(target, old);
                         renamed.Add(new KeyValuePair<string, string>(target, old));
                     }
-                    File.Move(file, target);
+                    File.Move(src, target);
                     placed.Add(target);
                 }
             }
@@ -559,13 +1157,7 @@ namespace Yktk3Launcher
                     TryDeleteFile(target);
                 foreach (KeyValuePair<string, string> pair in renamed)
                 {
-                    try
-                    {
-                        File.Move(pair.Value, pair.Key);
-                    }
-                    catch (Exception)
-                    {
-                    }
+                    try { File.Move(pair.Value, pair.Key); } catch (Exception) { }
                 }
                 throw;
             }
@@ -574,9 +1166,42 @@ namespace Yktk3Launcher
                 File.AppendAllLines(Path.Combine(dir, Leftovers), busy.Select(old => old.Substring(dir.Length + 1)), new UTF8Encoding(false));
         }
 
-        // At start: *.old files an update could not delete, and the download folder of an update that did not finish.
+        static void CopyReplace(string dir, string source, List<string> files)
+        {
+            var busy = new List<string>();
+            foreach (string relative in files)
+            {
+                string src = Path.Combine(source, relative);
+                string target = Path.Combine(dir, relative);
+                Directory.CreateDirectory(Path.GetDirectoryName(target));
+                try
+                {
+                    File.Copy(src, target, true);
+                }
+                catch (IOException)
+                {
+                    string old = MoveAsideName(dir, target);
+                    File.Move(target, old);
+                    File.Copy(src, target, true);
+                    if (!TryDeleteFile(old))
+                        busy.Add(old.Substring(dir.Length + 1));
+                }
+            }
+            if (busy.Count > 0)
+                File.AppendAllLines(Path.Combine(dir, Leftovers), busy, new UTF8Encoding(false));
+        }
+
         public static void Cleanup(string dir)
         {
+            string oldLauncher = Path.Combine(dir, OldLauncherName);
+            string download = DownloadDir(dir);
+            for (int i = 0; i < 5 && (File.Exists(oldLauncher) || Directory.Exists(download)); i++)
+            {
+                TryDeleteFile(oldLauncher);
+                TryDelete(download);
+                if (File.Exists(oldLauncher) || Directory.Exists(download))
+                    System.Threading.Thread.Sleep(200);
+            }
             string list = Path.Combine(dir, Leftovers);
             try
             {
@@ -594,7 +1219,7 @@ namespace Yktk3Launcher
             catch (Exception)
             {
             }
-            TryDelete(Staging(dir));
+            TryDelete(LegacyStaging(dir));
         }
 
         static bool TryDeleteFile(string path)
@@ -630,7 +1255,7 @@ namespace Yktk3Launcher
         }
     }
 
-    // --diagnose, --install-korean and --update (no window).
+    // --diagnose, --install-korean, --update and --rollback (no window).
     public static class CommandLine
     {
         public static int Run(Launcher launcher, string[] args)
@@ -656,8 +1281,13 @@ namespace Yktk3Launcher
                                 ", version " + (KoreanPatch.Version(launcher) ?? "-") + ", zip found " + (KoreanPatch.FindZip(launcher) ?? "-"));
                 if (args.Any(a => a.Equals("--check-update", StringComparison.OrdinalIgnoreCase)))
                 {
-                    ReleaseUpdate update = Releases.Check(launcher.Dir);
+                    ReleaseUpdate update = Releases.Check(launcher);
+                    string[] ready = ReleaseUpdater.Ready(launcher);
+                    text.AppendLine("auth: " + UpdateAuth.Describe(launcher));
                     text.AppendLine("update: local " + (update.Local ?? "-") + ", latest " + (update.Latest ?? "-") + ", newer " + update.Newer +
+                                    (update.Skipped ? ", skipped true" : "") +
+                                    (ready != null ? ", ready " + ready[0] : "") +
+                                    (ReleaseUpdater.Previous(launcher) != null ? ", previous " + ReleaseUpdater.Previous(launcher) : "") +
                                     (update.Error != null ? ", error " + update.Error : "") + ", page " + (update.Page ?? "-"));
                 }
                 string report = i + 1 < args.Length && !args[i + 1].StartsWith("--") ? args[i + 1] : Path.Combine(launcher.Dir, "diagnose.txt");
@@ -688,6 +1318,26 @@ namespace Yktk3Launcher
                     UpdateResult result = ReleaseUpdater.Run(launcher, null);
                     line = result.Version == null ? "already the newest: " + Releases.Version(launcher.Dir)
                                                   : "updated to " + result.Version + (result.Note.Length > 0 ? " - " + result.Note : "");
+                }
+                catch (Exception error)
+                {
+                    line = "failed: " + error.Message;
+                    code = 1;
+                }
+                File.WriteAllText(report, line + "\r\n", new UTF8Encoding(false));
+                return code;
+            }
+            i = Array.FindIndex(args, a => a.Equals("--rollback", StringComparison.OrdinalIgnoreCase));
+            if (i >= 0)
+            {
+                string report = i + 1 < args.Length && !args[i + 1].StartsWith("--") ? args[i + 1] : Path.Combine(launcher.Dir, "rollback.txt");
+                string line;
+                int code = 0;
+                try
+                {
+                    string prev = ReleaseUpdater.Previous(launcher);
+                    ReleaseUpdater.Rollback(launcher, null);
+                    line = "rolled back to " + prev;
                 }
                 catch (Exception error)
                 {

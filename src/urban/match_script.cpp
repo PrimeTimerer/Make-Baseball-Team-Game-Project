@@ -65,6 +65,42 @@ namespace urban::matchscript
         };
         constexpr const char *kActionKeys[] = {"", "hr", "hit", "k", "bb"};
 
+        // Which match types a forced-result rule fires in (bitmask against simgame match [0x5E783C]+0x39C via
+        // sub_29FF88: 2 = live 3D match, 0 = full calendar/CPU sim or skip-to-end, 1 = fast in-match scoreboard/skip).
+        constexpr int kModeOff = 0;
+        constexpr int kMode3d = 1;
+        constexpr int kModeSim = 2;
+        constexpr int kModeBoth = kMode3d | kModeSim; // 3 (default, keeps existing match_script.ini behavior)
+        constexpr const char *kModeKeys[] = {"off", "3d", "sim", "both"};
+
+        int parseMode(const std::string &token)
+        {
+            if (token == "off" || token == "none" || token == "0")
+                return kModeOff;
+            if (token == "3d" || token == "1")
+                return kMode3d;
+            if (token == "sim" || token == "2")
+                return kModeSim;
+            if (token == "both" || token == "3")
+                return kModeBoth;
+            return kModeBoth;
+        }
+
+        const char *modeLabel(int mode)
+        {
+            switch (mode & kModeBoth)
+            {
+            case kModeOff:
+                return "꺼짐";
+            case kMode3d:
+                return "3D만";
+            case kModeSim:
+                return "시뮬만";
+            default:
+                return "3D+시뮬";
+            }
+        }
+
         // When a rule or a stack works (owner 11-07: "경기의 상황과 스코어에 따라서"): the match situation as the subject's
         // club sees it (a batter rule or batter stat: the batting club; a pitcher rule or pitcher stat: the fielding club).
         // From the simgame match [0x5E783C]: +0x14 inning (0-based), +0x18 the batting club (0 top, 1 bottom), +0xD0
@@ -88,9 +124,11 @@ namespace urban::matchscript
             bool pitcher = false;
             Action action = Action::None;
             Condition when;
+            int mode = kModeBoth; // bit 0: 3D match, bit 1: simulation (0 off, 1 3D only, 2 sim only, 3 both)
             bool operator==(const Rule &other) const
             {
-                return target == other.target && pitcher == other.pitcher && action == other.action && when == other.when;
+                return target == other.target && pitcher == other.pitcher && action == other.action && when == other.when &&
+                       (mode & kModeBoth) == (other.mode & kModeBoth);
             }
         };
 
@@ -307,6 +345,10 @@ namespace urban::matchscript
                         if (parts[2] == kActionKeys[a])
                             rule.action = static_cast<Action>(a);
                     rule.when = conditionOf(parts, 3);
+                    if (parts.size() >= 11u)
+                        rule.mode = parseMode(parts[10]);
+                    else if (parts.size() == 4u)
+                        rule.mode = parseMode(parts[3]);
                     if (rule.action != Action::None && rule.target >= -3)
                         settings.rules.push_back(rule);
                 }
@@ -338,7 +380,7 @@ namespace urban::matchscript
             {
                 std::ofstream file(temp, std::ios::binary | std::ios::trunc);
                 file << "# 경기 스크립트 (게임 메뉴 F2 > 경기 스크립트 탭이 씀)\r\n";
-                file << "# rule=<own|opp|all|선수 ID>,<bat|pit>,<hr|hit|k|bb>  steal=1: 내 구단 도루 무조건 성공\r\n";
+                file << "# rule=<own|opp|all|선수 ID>,<bat|pit>,<hr|hit|k|bb>[,조건 7칸[,both|3d|sim|off]]  steal=1: 내 구단 도루 무조건 성공\r\n";
                 file << "# limit=한 이닝에 강제하는 홈런·안타·볼넷 수  boost=<own|opp|all|선수 ID>,<능력치>,<배율 %>,<더하는 값>\r\n";
                 file << "# 끝의 7칸 = 조건: 이닝부터,이닝까지,점수(1 이김 2 짐 3 동점 4 이기거나 동점 5 지거나 동점),점수차 최소,최대,주자(1 없음 2 있음 3 득점권 4 만루),아웃(1+아웃 수)\r\n";
                 file << "enabled=" << (settings.enabled ? 1 : 0) << "\r\n";
@@ -359,8 +401,16 @@ namespace urban::matchscript
                     return target == -1 ? std::string("own") : target == -2 ? std::string("opp") : target == -3 ? std::string("all") : std::to_string(target);
                 };
                 for (const Rule &rule : settings.rules)
+                {
+                    const int mode = rule.mode & kModeBoth;
                     file << "rule=" << targetKey(rule.target) << ',' << (rule.pitcher ? "pit" : "bat") << ','
-                         << kActionKeys[static_cast<int>(rule.action)] << (rule.when.any() ? conditionText(rule.when) : std::string()) << "\r\n";
+                         << kActionKeys[static_cast<int>(rule.action)];
+                    if (rule.when.any() || mode != kModeBoth)
+                        file << conditionText(rule.when);
+                    if (mode != kModeBoth)
+                        file << ',' << kModeKeys[mode];
+                    file << "\r\n";
+                }
                 for (const Boost &boost : settings.boosts)
                     file << "boost=" << targetKey(boost.target) << ',' << kStats[boost.stat].key << ',' << boost.percent << ','
                          << boost.add << (boost.when.any() ? conditionText(boost.when) : std::string()) << "\r\n";
@@ -399,8 +449,19 @@ namespace urban::matchscript
             g_stamp = stamp;
             g_haveStamp = true;
             g_settings = load(g_path);
-            std::fprintf(stderr, "[script] match scripts %s, %zu rules, %zu boosts, limit %d per half-inning, steals %s (+%zu rules), bso own %d/%d/%d opp %d/%d/%d (+%zu with conditions) cap %d\n",
-                         g_settings.enabled ? "on" : "off", g_settings.rules.size(), g_settings.boosts.size(), g_settings.limit,
+            size_t rules3dOnly = 0, rulesSimOnly = 0, rulesOff = 0;
+            for (const Rule &rule : g_settings.rules)
+            {
+                const int mode = rule.mode & kModeBoth;
+                if (mode == kMode3d)
+                    ++rules3dOnly;
+                else if (mode == kModeSim)
+                    ++rulesSimOnly;
+                else if (mode == kModeOff)
+                    ++rulesOff;
+            }
+            std::fprintf(stderr, "[script] match scripts %s, %zu rules (3d:%zu sim:%zu off:%zu), %zu boosts, limit %d per half-inning, steals %s (+%zu rules), bso own %d/%d/%d opp %d/%d/%d (+%zu with conditions) cap %d\n",
+                         g_settings.enabled ? "on" : "off", g_settings.rules.size(), rules3dOnly, rulesSimOnly, rulesOff, g_settings.boosts.size(), g_settings.limit,
                          g_settings.steal ? "always safe" : "as they are", g_settings.steals.size(), g_settings.bso[0][0], g_settings.bso[0][1],
                          g_settings.bso[0][2], g_settings.bso[1][0], g_settings.bso[1][1], g_settings.bso[1][2], g_settings.bsoRules.size(),
                          g_settings.bsoCap);
@@ -471,6 +532,8 @@ namespace urban::matchscript
             int outs = 0;
             int runs[2] = {0, 0};
             bool base[3] = {false, false, false}; // 1B, 2B, 3B
+            uint32_t matchMode = 0;               // match +0x39C (sub_29FF88): 2 = 3D match, 0 = full sim, 1 = fast in-match sim
+            bool is3d() const { return matchMode == 2u; }
         };
         Situation g_situation;
 
@@ -484,6 +547,7 @@ namespace urban::matchscript
             situation.inning = static_cast<int>(r32(match + 0x14u)) + 1;
             situation.batting = r32(match + 0x18u) != 0u ? 1 : 0;
             situation.outs = static_cast<int>(r32(match + 0xD0u));
+            situation.matchMode = r32(match + 0x39Cu);
             for (uint32_t b = 0; b < 3u; ++b)
                 situation.base[b] = r8(match + 0x5874u + 3u * b) != 0xFFu;
             // The line score at +0x5880: a byte per half-inning (1回表, 1回裏, 2回表, ...), 16 innings; the runs are its sums
@@ -519,24 +583,41 @@ namespace urban::matchscript
             return when.outs == 0 || now.outs == when.outs - 1;
         }
 
+        bool modeMatches(int mode)
+        {
+            const int mask = mode & kModeBoth;
+            if (mask == kModeOff)
+                return false;
+            if (mask == kModeBoth)
+                return true;
+            if (!g_situation.valid)
+                return false;
+            return g_situation.is3d() ? (mask & kMode3d) != 0 : (mask & kModeSim) != 0;
+        }
+
         Action pick(uint16_t batter, uint16_t pitcher)
         {
             const std::vector<Rule> &rules = g_settings.rules;
-            // A rule with a condition before one without (the same target and role): the conditional one wins when it holds.
+            // A rule with a condition before one without, and a mode-specific rule (3D only / sim only) before "both".
             auto byId = [&rules](uint16_t id, bool pitcherRule) {
                 for (const bool conditional : {true, false})
-                    for (const Rule &rule : rules)
-                        if (rule.pitcher == pitcherRule && rule.target == id && rule.when.any() == conditional && holds(rule.when, pitcherRule))
-                            return rule.action;
+                    for (const bool modeSpecific : {true, false})
+                        for (const Rule &rule : rules)
+                            if (rule.pitcher == pitcherRule && rule.target == id && rule.when.any() == conditional &&
+                                ((rule.mode & kModeBoth) != kModeBoth) == modeSpecific && modeMatches(rule.mode) &&
+                                holds(rule.when, pitcherRule))
+                                return rule.action;
                 return Action::None;
             };
             auto byGroup = [&rules](bool pitcherRule) {
                 const bool self = pitcherRule ? g_pitcherOwn : g_batterOwn, other = pitcherRule ? g_batterOwn : g_pitcherOwn;
                 for (const bool conditional : {true, false})
-                    for (const Rule &rule : rules)
-                        if (rule.pitcher == pitcherRule && rule.target < 0 && groupMatches(rule.target, self, other) &&
-                            rule.when.any() == conditional && holds(rule.when, pitcherRule))
-                            return rule.action;
+                    for (const bool modeSpecific : {true, false})
+                        for (const Rule &rule : rules)
+                            if (rule.pitcher == pitcherRule && rule.target < 0 && groupMatches(rule.target, self, other) &&
+                                rule.when.any() == conditional && ((rule.mode & kModeBoth) != kModeBoth) == modeSpecific &&
+                                modeMatches(rule.mode) && holds(rule.when, pitcherRule))
+                                return rule.action;
                 return Action::None;
             };
             // A picked player's rule first, the batter before the pitcher; then the group rules.
@@ -568,8 +649,8 @@ namespace urban::matchscript
 
         void log(Action action, const char *what, uint32_t from, uint32_t to)
         {
-            std::fprintf(stderr, "[script] batter %u vs pitcher %u (%s): %s 0x%x -> 0x%x\n", g_batter, g_pitcher,
-                         kActionKeys[static_cast<int>(action)], what, from, to);
+            std::fprintf(stderr, "[script] batter %u vs pitcher %u (%s, %s): %s 0x%x -> 0x%x\n", g_batter, g_pitcher,
+                         kActionKeys[static_cast<int>(action)], g_situation.is3d() ? "3D" : "sim", what, from, to);
         }
 
         // A stat's factor for the batter or the pitcher: a picked player's boost first, then the groups.
@@ -883,10 +964,10 @@ namespace urban::matchscript
                 if (stats && r32(rg + 0xD4u) != lastAtBat)
                 {
                     lastAtBat = r32(rg + 0xD4u);
-                    std::fprintf(stderr, "[stat] pa %u vs %u inn %d%s outs %d bases %d%d%d score %d-%d%s ev %u/%u\n", g_batter, g_pitcher,
-                                 g_situation.inning, g_situation.batting ? "b" : "t", g_situation.outs, g_situation.base[0] ? 1 : 0,
-                                 g_situation.base[1] ? 1 : 0, g_situation.base[2] ? 1 : 0, g_situation.runs[0], g_situation.runs[1],
-                                 g_situation.valid ? "" : " (no match state)", g_phase1Count, g_phase11Count);
+                    std::fprintf(stderr, "[stat] pa %u vs %u mode %u(%s) inn %d%s outs %d bases %d%d%d score %d-%d%s ev %u/%u\n", g_batter, g_pitcher,
+                                 g_situation.matchMode, g_situation.is3d() ? "3D" : "sim", g_situation.inning, g_situation.batting ? "b" : "t",
+                                 g_situation.outs, g_situation.base[0] ? 1 : 0, g_situation.base[1] ? 1 : 0, g_situation.base[2] ? 1 : 0,
+                                 g_situation.runs[0], g_situation.runs[1], g_situation.valid ? "" : " (no match state)", g_phase1Count, g_phase11Count);
                     g_phase1Count = g_phase11Count = 0;
                     // the batter's active skills (skill object [0x5E75F8]: side 0x6132, slot rg+0xA4 x 0x35A, flags +0xF0D, IDs +0xEFE)
                     const uint32_t skillObject = r32(0x5E75F8u), matchNow0 = r32(kMatchPtr);
@@ -1051,7 +1132,7 @@ namespace urban::matchscript
 
         std::mutex g_menuMutex;
         Settings g_menu; // the menu's copy (GS thread)
-        int g_pickTeam = 0, g_pickKind = 0, g_groupTarget = 0, g_groupRole = 0, g_groupAction = 0;
+        int g_pickTeam = 0, g_pickKind = 0, g_groupTarget = 0, g_groupRole = 0, g_groupAction = 0, g_groupMode = kModeBoth;
         std::set<uint16_t> g_selected; // the checked players (global IDs), menu thread
         int g_boostTarget = 0, g_boostStat = 0;
         Condition g_when; // the condition the next rule or stack gets
@@ -1061,8 +1142,8 @@ namespace urban::matchscript
             int from = 1, to = 3, action = 0;
         };
         std::vector<InningRow> g_innRows = {{1, 3, 4}, {4, 6, 2}, {7, 9, 1}}; // the owner's example: 볼넷, 안타, 홈런
-        // The one-player panel: the player (global ID, -1 none yet), its own condition, role, result, rows and stat.
-        int g_perPlayer = -1, g_perRole = 0, g_perAction = 0, g_perStat = 0;
+        // The one-player panel: the player (global ID, -1 none yet), its own condition, role, result, mode, rows and stat.
+        int g_perPlayer = -1, g_perRole = 0, g_perAction = 0, g_perMode = kModeBoth, g_perStat = 0;
         Condition g_perWhen;
         std::vector<InningRow> g_perRows = {{1, 3, 4}, {4, 6, 2}, {7, 9, 1}};
         int g_stealPickSide = 0, g_stealPickResult = 0; // the steal entry to add: side, 0 safe / 1 out
@@ -1342,10 +1423,33 @@ namespace urban::matchscript
                 ui->text_disabled(("지금 조건: " + conditionLabel(when)).c_str());
                 ui->pop_id();
             };
-            // One result per target, role and condition: the same condition again replaces it, another condition adds one.
+            // Two inline checkboxes for 3D match and simulation on/off (4 combinations: both, 3D only, sim only, off).
+            auto modeCheckboxes = [ui](int &mode, const char *suffix) -> bool {
+                bool edited = false;
+                int on3d = (mode & kMode3d) != 0 ? 1 : 0;
+                int onSim = (mode & kModeSim) != 0 ? 1 : 0;
+                const std::string label3d = std::string("3D##3d") + suffix;
+                const std::string labelSim = std::string("시뮬##sim") + suffix;
+                if (ui->checkbox(label3d.c_str(), &on3d))
+                {
+                    mode = (mode & ~kMode3d) | (on3d ? kMode3d : 0);
+                    edited = true;
+                }
+                ui->tooltip("3D 경기(직접 보기·감독 경기)에서 발동");
+                ui->same_line();
+                if (ui->checkbox(labelSim.c_str(), &onSim))
+                {
+                    mode = (mode & ~kModeSim) | (onSim ? kModeSim : 0);
+                    edited = true;
+                }
+                ui->tooltip("시뮬레이션(일정 진행·결과 표시·간이 진행·다른 구단 경기)에서 발동");
+                return edited;
+            };
+            // One result per target, role, condition and match mode: the same mode replaces it, another mode (e.g. 3D vs sim) adds one.
             auto addRule = [&settings](const Rule &rule) {
                 for (Rule &existing : settings.rules)
-                    if (existing.target == rule.target && existing.pitcher == rule.pitcher && existing.when == rule.when)
+                    if (existing.target == rule.target && existing.pitcher == rule.pitcher && existing.when == rule.when &&
+                        (existing.mode & kModeBoth) == (rule.mode & kModeBoth))
                     {
                         existing.action = rule.action;
                         return;
@@ -1419,16 +1523,23 @@ namespace urban::matchscript
                     int removeRule = -1, removeStack = -1;
                     for (size_t i = 0; i < settings.rules.size(); ++i)
                     {
-                        const Rule &rule = settings.rules[i];
+                        Rule &rule = settings.rules[i];
                         if (rule.target != id)
                             continue;
                         ui->push_id(6000 + static_cast<int>(i));
                         if (ui->small_button("빼기"))
                             removeRule = static_cast<int>(i);
                         ui->same_line();
-                        ui->text((std::string(rule.pitcher ? "투수일 때 " : "타자일 때 ") + (rule.pitcher ? kPitcherActions : kBatterActions)[static_cast<int>(rule.action) - 1] +
-                                  " · " + conditionLabel(rule.when))
-                                     .c_str());
+                        if (modeCheckboxes(rule.mode, "per"))
+                            changed = true;
+                        ui->same_line();
+                        const std::string line = std::string(rule.pitcher ? "투수일 때 " : "타자일 때 ") +
+                                                 (rule.pitcher ? kPitcherActions : kBatterActions)[static_cast<int>(rule.action) - 1] +
+                                                 " · " + modeLabel(rule.mode) + " · " + conditionLabel(rule.when);
+                        if ((rule.mode & kModeBoth) == kModeOff)
+                            ui->text_disabled(line.c_str());
+                        else
+                            ui->text(line.c_str());
                         ui->pop_id();
                     }
                     for (size_t i = 0; i < settings.boosts.size(); ++i)
@@ -1460,9 +1571,11 @@ namespace urban::matchscript
                     ui->set_next_width(110.0f);
                     ui->combo("##peraction", &g_perAction, g_perRole ? kPitcherActions : kBatterActions, 4);
                     ui->same_line();
+                    modeCheckboxes(g_perMode, "peradd");
+                    ui->same_line();
                     if (ui->button("이 선수에게만 더하기##perrule"))
                     {
-                        addRule(Rule{id, g_perRole == 1, static_cast<Action>(g_perAction + 1), g_perWhen});
+                        addRule(Rule{id, g_perRole == 1, static_cast<Action>(g_perAction + 1), g_perWhen, g_perMode});
                         changed = true;
                     }
                     // By innings, for this player (its own rows).
@@ -1513,7 +1626,7 @@ namespace urban::matchscript
                                 Condition when = g_perWhen;
                                 when.innFrom = row.from;
                                 when.innTo = row.to;
-                                addRule(Rule{id, g_perRole == 1, static_cast<Action>(row.action), when});
+                                addRule(Rule{id, g_perRole == 1, static_cast<Action>(row.action), when, g_perMode});
                             }
                         changed = true;
                     }
@@ -1538,25 +1651,48 @@ namespace urban::matchscript
                                             "명 모두에게 더합니다. 한 명만 바꾸려면 위 '선수 한 명씩 설정'을 쓰세요.";
 
             // Forced results
-            ui->separator_text("결과 강제 (먼저 맞는 것: 고른 선수 타자 > 고른 선수 투수 > 전체 타자 > 전체 투수, 조건 있는 규칙이 먼저)");
+            ui->separator_text("결과 강제 (먼저 맞는 것: 고른 선수 타자 > 고른 선수 투수 > 전체 타자 > 전체 투수, 조건·경기구분 있는 규칙이 먼저)");
             if (settings.rules.empty())
                 ui->text_disabled("규칙이 없습니다.");
+            else
+            {
+                ui->text_disabled("발동 경기 한꺼번에:");
+                auto bulkModeButton = [&](const char *label, int mode) {
+                    ui->same_line();
+                    if (ui->small_button(label))
+                    {
+                        for (Rule &rule : settings.rules)
+                            rule.mode = mode;
+                        changed = true;
+                    }
+                };
+                bulkModeButton("3D+시뮬##allmode", kModeBoth);
+                bulkModeButton("3D만##allmode", kMode3d);
+                bulkModeButton("시뮬만##allmode", kModeSim);
+                bulkModeButton("모두 끄기##allmode", kModeOff);
+            }
             int remove = -1;
             for (size_t i = 0; i < settings.rules.size(); ++i)
             {
-                const Rule &rule = settings.rules[i];
+                Rule &rule = settings.rules[i];
                 const char *what = (rule.pitcher ? kPitcherActions : kBatterActions)[static_cast<int>(rule.action) - 1];
                 ui->push_id(static_cast<int>(i));
                 if (ui->small_button("빼기"))
                     remove = static_cast<int>(i);
                 ui->same_line();
-                ui->text((nameOfTarget(rule.target) + " · " + (rule.pitcher ? "투수일 때 " : "타자일 때 ") + what + " · " +
-                          conditionLabel(rule.when))
-                             .c_str());
+                if (modeCheckboxes(rule.mode, "row"))
+                    changed = true;
+                ui->same_line();
+                const std::string line = nameOfTarget(rule.target) + " · " + (rule.pitcher ? "투수일 때 " : "타자일 때 ") + what +
+                                         " · " + modeLabel(rule.mode) + " · " + conditionLabel(rule.when);
+                if ((rule.mode & kModeBoth) == kModeOff)
+                    ui->text_disabled(line.c_str());
+                else
+                    ui->text(line.c_str());
                 ui->same_line();
                 if (ui->small_button("위 조건 붙이기"))
                 {
-                    settings.rules[i].when = g_when;
+                    rule.when = g_when;
                     changed = true;
                 }
                 ui->tooltip("위 '발동 조건'에 지금 정한 조건을 이 규칙에 붙입니다. '조건 없음으로'를 누른 뒤 붙이면 조건이 떨어집니다.");
@@ -1568,7 +1704,7 @@ namespace urban::matchscript
                 changed = true;
             }
             const char *roles[] = {"타자", "투수"};
-            ui->set_next_width(200.0f);
+            ui->set_next_width(180.0f);
             ui->combo("##ruletarget", &g_groupTarget, targets, havePlayer ? 4 : 3);
             ui->same_line();
             ui->set_next_width(70.0f);
@@ -1577,14 +1713,17 @@ namespace urban::matchscript
             ui->set_next_width(110.0f);
             ui->combo("##ruleaction", &g_groupAction, g_groupRole ? kPitcherActions : kBatterActions, 4);
             ui->same_line();
+            modeCheckboxes(g_groupMode, "add");
+            ui->same_line();
             if (ui->button("이 조건으로 더하기##rule") && (g_groupTarget < 3 || havePlayer))
             {
                 for (const int target : targetsOf(g_groupTarget))
-                    addRule(Rule{target, g_groupRole == 1, static_cast<Action>(g_groupAction + 1), g_when});
+                    addRule(Rule{target, g_groupRole == 1, static_cast<Action>(g_groupAction + 1), g_when, g_groupMode});
                 changed = true;
             }
             if (bulk && g_groupTarget == 3)
                 ui->text_colored(0xFF5050FFu, bulkWarning.c_str());
+            ui->text_disabled("각 규칙의 3D / 시뮬 체크로 3D만·시뮬만·둘 다·꺼짐을 언제든 바꿀 수 있습니다. 같은 선수에 3D만·시뮬만 규칙을 따로 둘 수도 있습니다.");
             ui->text_disabled("같은 선수에게 조건이 다른 규칙을 여러 개 둘 수 있습니다: 위 '발동 조건'을 바꿔 가며 더하거나, 아래 이닝별 표로 한 번에 넣으세요.");
             // Several results by innings at once (owner, 11-08: "1~3은 볼넷, 4~6은 안타, 7~9는 홈런"), for the target and role above.
             if (ui->collapsing_header("이닝별로 한꺼번에 더하기 (대상·역할은 바로 위 칸)", 0))
@@ -1637,7 +1776,7 @@ namespace urban::matchscript
                                 Condition when = g_when; // its score, runners and outs too
                                 when.innFrom = row.from;
                                 when.innTo = row.to;
-                                addRule(Rule{target, g_groupRole == 1, static_cast<Action>(row.action), when});
+                                addRule(Rule{target, g_groupRole == 1, static_cast<Action>(row.action), when, g_groupMode});
                             }
                     changed = true;
                 }

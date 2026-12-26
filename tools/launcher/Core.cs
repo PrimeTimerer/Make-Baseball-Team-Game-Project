@@ -33,14 +33,18 @@ namespace Yktk3Launcher
             catch (Exception)
             {
             }
+            var launcher = new Launcher(AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\', '/'));
+            if (args.Any(a => a.Equals("--selftest", StringComparison.OrdinalIgnoreCase)))
+                return RunSelfTest(launcher);
             var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
             using (Stream theme = typeof(Program).Assembly.GetManifestResourceStream("Theme.xaml"))
                 app.Resources = (ResourceDictionary)XamlReader.Load(theme);
-            var launcher = new Launcher(AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\', '/'));
-            ReleaseUpdater.Cleanup(launcher.Dir); // *.old files a past update left in use (Setup.cs)
-            int command = CommandLine.Run(launcher, args); // --diagnose, --install-korean, --update (Setup.cs)
+            ReleaseUpdater.Cleanup(launcher.Dir);
+            int command = CommandLine.Run(launcher, args); // --diagnose, --install-korean, --update, --rollback (Setup.cs)
             if (command >= 0)
                 return command;
+            if (ReleaseUpdater.ApplyAtStart(launcher, args))
+                return 0;
             bool play = args.Any(a => a.Equals("--play", StringComparison.OrdinalIgnoreCase));
             MainWindow window = null;
             Func<MainWindow> showWindow = delegate
@@ -70,6 +74,40 @@ namespace Yktk3Launcher
             else
                 showWindow();
             return app.Run();
+        }
+
+        static int RunSelfTest(Launcher launcher)
+        {
+            try
+            {
+                using (Stream theme = typeof(Program).Assembly.GetManifestResourceStream("Theme.xaml"))
+                {
+                    if (theme == null)
+                        throw new InvalidOperationException("Theme.xaml resource missing");
+                    var dict = (ResourceDictionary)XamlReader.Load(theme);
+                    if (dict == null || dict.Count == 0)
+                        throw new InvalidOperationException("Theme.xaml resource empty");
+                }
+                string version = Releases.Version(launcher.Dir);
+                string dummy = version ?? "";
+                if (dummy == null)
+                    throw new InvalidOperationException("Releases.Version failed");
+                return 0;
+            }
+            catch (Exception error)
+            {
+                try
+                {
+                    Directory.CreateDirectory(launcher.LogsDir);
+                    File.WriteAllText(Path.Combine(launcher.LogsDir, "crash.txt"),
+                        DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " --selftest failed\r\n" + error + "\r\n",
+                        new UTF8Encoding(false));
+                }
+                catch (Exception)
+                {
+                }
+                return 1;
+            }
         }
     }
 
