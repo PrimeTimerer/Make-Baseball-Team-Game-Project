@@ -1,0 +1,7 @@
+{
+ "note": "play-by-play short position names at 0x624c80 (stride 6, 9 entries; xref 0x3710fc)",
+ "base": "0x624c80",
+ "stride": 6,
+ "ja": ["投", "捕", "一", "二", "三", "遊", "左", "中", "右"],
+ "ko": ["투", "포", "1", "2", "3", "유", "좌", "중", "우"]
+}

@@ -341,17 +341,20 @@ def ram_patches(m, warnings):
             continue
         t = json.load(open(os.path.join(folder, name), encoding="utf-8"))
         base, stride = int(t["base"], 16), int(t["stride"])
+        offset = int(t.get("offset", 0))
+        max_len = int(t.get("max_len", stride - offset - 1))
         for i, (ja, ko) in enumerate(zip(t["ja"], t["ko"])):
-            addr = base + i * stride
-            have = mem(addr, stride).split(b"\0")[0]
+            addr = base + i * stride + offset
+            slot = max_len + 1
+            have = mem(addr, slot).split(b"\0")[0]
             if have != ja.encode("cp932"):
                 warnings.append("%s %d: the executable has %r at %#x, not %s; skipped" % (name, i, have, addr, ja))
                 continue
             b = encode(ko, m)
-            if len(b) > stride - 1:
-                warnings.append("%s %d %s: %d bytes > %d; skipped" % (name, i, ko, len(b), stride - 1))
+            if len(b) > max_len:
+                warnings.append("%s %d %s: %d bytes > %d; skipped" % (name, i, ko, len(b), max_len))
                 continue
-            out.append((addr, b + bytes(stride - len(b)), mem(addr, stride)))
+            out.append((addr, b + bytes(slot - len(b)), mem(addr, slot)))
     return out
 
 
@@ -494,13 +497,52 @@ def build_textures(out, work, warnings):
     return len([f for f in os.listdir(target) if f.endswith(".png")]) if os.path.isdir(target) else 0
 
 
+def data_texts():
+    folder = os.path.join(HERE, "data")
+    out = []
+    for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
+        if name.endswith(".json"):
+            t = json.load(open(os.path.join(folder, name), encoding="utf-8"))
+            out += [e[2] for e in t["entries"]]
+    return out
+
+
+def build_data_tables(m, files, out, warnings):
+    """tools/korean/data/*.json (fixed-slot TBB1/TBL1 tables in DATA/) -> DATA.CVM/DATA/..."""
+    folder = os.path.join(HERE, "data")
+    count = 0
+    for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
+        if not name.endswith(".json"):
+            continue
+        t = json.load(open(os.path.join(folder, name), encoding="utf-8"))
+        cvm_path = t["file"]
+        slot = int(t["slot"])
+        raw = bytearray(cvm.read(cvm_path, files))
+        for off_s, ja, ko in t["entries"]:
+            off = int(off_s, 16)
+            have = bytes(raw[off:off + slot]).split(b"\0")[0]
+            if have != ja.encode("cp932"):
+                warnings.append("%s %s: expected %s, got %r; skipped" % (name, off_s, ja, have))
+                continue
+            b = encode(ko, m)
+            if len(b) > slot - 1:
+                warnings.append("%s %s %s: %d bytes > %d; skipped" % (name, off_s, ko, len(b), slot - 1))
+                continue
+            raw[off:off + slot] = b + bytes(slot - len(b))
+        target = os.path.join(out, "DATA.CVM", *cvm_path.strip("/").split("/"))
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        open(target, "wb").write(bytes(raw))
+        count += 1
+    return count
+
+
 def ram_texts():
     folder = os.path.join(HERE, "ram")
     out = []
     for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
         if name.endswith(".json"):
             out += json.load(open(os.path.join(folder, name), encoding="utf-8"))["ko"]
-    return out + [e[3] for e in exe_entries()]
+    return out + [e[3] for e in exe_entries()] + data_texts()
 
 
 def main():
@@ -536,6 +578,7 @@ def main():
         else:
             build_message(key + ".PRS", tr, m, files, os.path.join(out, "DATA.CVM", "MESSAGE", key + ".PRS"))
     warnings = []
+    data_count = build_data_tables(m, files, out, warnings)
     twins = find_twins(files, work)
     build_twins(twins, texts, plans, m, files, out, warnings)
     tables = ram_patches(m, warnings)
@@ -561,8 +604,8 @@ def main():
     for w in warnings:
         print("warning: " + w)
     copies = sum(1 for t in twins if t[3] in texts)
-    print("Korean: %d syllables, %d translated files, %d copies elsewhere, %d plan names, %d memory patches "
-          "(%d executable strings), %d textures -> %s" % (len(syll), len(texts), copies, len(plans), len(patches), len(strings),
+    print("Korean: %d syllables, %d translated files, %d copies elsewhere, %d data tables, %d plan names, %d memory patches "
+          "(%d executable strings), %d textures -> %s" % (len(syll), len(texts), copies, data_count, len(plans), len(patches), len(strings),
                                                     textures, out))
 
 
